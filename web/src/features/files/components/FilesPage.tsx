@@ -3,7 +3,9 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   Archive,
   ChevronRight,
+  ClipboardPaste,
   Copy,
+  CopyPlus,
   Download,
   Eye,
   File,
@@ -26,8 +28,10 @@ import {
   Pencil,
   Recycle,
   RefreshCw,
+  Scissors,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react'
 import { notify } from '@/features/notifications'
@@ -54,6 +58,16 @@ import { enqueueUploadBatch } from '../upload-store'
 import { EntryThumbnail } from './EntryThumbnail'
 import { FilePreviewDialog, getPreviewKind } from './FilePreviewDialog'
 import { RecycleBinDrawer } from './RecycleBinDrawer'
+import { TransferDialog } from './TransferDialog'
+
+const INTERNAL_DRAG_MIME = 'application/x-netshare-items'
+
+interface FileClipboard {
+  mode: 'copy' | 'move'
+  items: FileItem[]
+  sourceShare: string
+  sourcePath: string
+}
 
 interface FilesPageProps {
   share: string
@@ -116,15 +130,15 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
     [onNavigate],
   )
 
-  // Dialog states
+  // Dialog & clipboard states
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
   const [renameTarget, setRenameTarget] = useState<FileEntry | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [transferMode, setTransferMode] = useState<'copy' | 'move' | null>(null)
-  const [destShare, setDestShare] = useState('')
-  const [destPath, setDestPath] = useState('')
-  const [transferConflict, setTransferConflict] = useState<'rename' | 'replace' | 'skip'>('rename')
+  const [clipboard, setClipboard] = useState<FileClipboard | null>(null)
+  const [clipboardConflict, setClipboardConflict] = useState<'rename' | 'replace' | 'skip'>('rename')
+  const [dropTargetKey, setDropTargetKey] = useState<string | null>(null)
   const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; entry: FileEntry } | null>(null)
   const [recycleOpen, setRecycleOpen] = useState(false)
@@ -132,6 +146,8 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const lastSelectedRef = useRef<string | null>(null)
+  const internalDragItemsRef = useRef<FileItem[] | null>(null)
 
   const entries = useInfiniteQuery(fileEntriesInfiniteQuery(activeShare, path))
   const createFolder = useCreateFolder()
@@ -210,6 +226,39 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
     return Array.from(selected).map((name) => ({ share: activeShare, path: joinPath(path, name) }))
   }, [selected, activeShare, path])
 
+  const selectedBytes = useMemo(() => {
+    let total = 0
+    for (const entry of allEntries) {
+      if (!entry.isDir && selected.has(entry.name)) total += entry.size
+    }
+    return total
+  }, [allEntries, selected])
+
+  const cutSet = useMemo(() => {
+    if (!clipboard || clipboard.mode !== 'move' || clipboard.sourceShare !== activeShare || clipboard.sourcePath !== path) {
+      return null
+    }
+    return new Set(clipboard.items.map((it) => it.path))
+  }, [clipboard, activeShare, path])
+
+  const canPasteHere = useMemo(() => {
+    if (!clipboard || !canWrite || !activeShare) return false
+    if (clipboard.mode !== 'move') return true
+    const cleanDest = path.replace(/^\/+|\/+$/g, '')
+    const isSelf = clipboard.items.some((it) => {
+      if (it.share !== activeShare) return false
+      const cleanSrc = it.path.replace(/^\/+|\/+$/g, '')
+      return cleanDest === cleanSrc || cleanDest.startsWith(cleanSrc + '/')
+    })
+    if (isSelf) return false
+    const isSameDir = clipboard.items.every((it) => {
+      if (it.share !== activeShare) return false
+      const parent = it.path.includes('/') ? it.path.slice(0, it.path.lastIndexOf('/')) : ''
+      return parent === cleanDest
+    })
+    return !isSameDir
+  }, [clipboard, canWrite, activeShare, path])
+
   const breadcrumbs = useMemo(() => {
     if (!path) return []
     const parts = path.split('/').filter(Boolean)
@@ -258,20 +307,103 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
     }
   }, [contextMenu])
 
-  // Keyboard shortcuts: Escape, Ctrl/Cmd+A, Backspace (up folder), Enter (open), Delete, F2 (rename).
+  const runTransfer = useCallback(
+    (
+      mode: 'copy' | 'move',
+      items: FileItem[],
+      destination: { share: string; path: string },
+      conflict: 'rename' | 'replace' | 'skip',
+      onDone?: () => void,
+    ) => {
+      if (items.length === 0 || !destination.share) return
+      const payload = {
+        items,
+        destination: {
+          share: destination.share,
+          path: destination.path.trim().replace(/^\/+|\/+$/g, ''),
+        },
+        conflict,
+      }
+      const mutation = mode === 'copy' ? copyFiles : moveFiles
+      mutation.mutate(payload, {
+        onSuccess: (res) => {
+          setSelected(new Set())
+          onDone?.()
+          const destLabel = `/${payload.destination.share}${payload.destination.path ? `/${payload.destination.path}` : ''}`
+          if (res.job) {
+            notify.info(`${mode === 'copy' ? 'Copy' : 'Move'} queued`, `Transferring to ${destLabel} in background jobs.`)
+          } else {
+            notify.success(
+              mode === 'copy' ? 'Copied' : 'Moved',
+              `${items.length} item${items.length === 1 ? '' : 's'} → ${destLabel}`,
+            )
+          }
+        },
+        onError: (err) => notify.error(err),
+      })
+    },
+    [copyFiles, moveFiles],
+  )
+
+  const handleStageClipboard = useCallback(
+    (mode: 'copy' | 'move') => {
+      if (selectedItems.length === 0 || !activeShare) return
+      setClipboard({ mode, items: selectedItems, sourceShare: activeShare, sourcePath: path })
+      notify.info(
+        mode === 'copy' ? 'Copied to clipboard' : 'Cut to clipboard',
+        `${selectedItems.length} item${selectedItems.length === 1 ? '' : 's'} — navigate to any folder or share and press Ctrl+V to paste.`,
+      )
+    },
+    [selectedItems, activeShare, path],
+  )
+
+  const handlePasteClipboard = useCallback(() => {
+    if (!clipboard || !canPasteHere || !activeShare) return
+    runTransfer(
+      clipboard.mode,
+      clipboard.items,
+      { share: activeShare, path },
+      clipboardConflict,
+      () => {
+        if (clipboard.mode === 'move') setClipboard(null)
+      },
+    )
+  }, [clipboard, canPasteHere, activeShare, path, clipboardConflict, runTransfer])
+
+  const handleDuplicateSelected = useCallback(() => {
+    if (selectedItems.length === 0 || !activeShare || !canWrite) return
+    runTransfer('copy', selectedItems, { share: activeShare, path }, 'rename')
+  }, [selectedItems, activeShare, path, canWrite, runTransfer])
+
+  // Keyboard shortcuts: Escape, Ctrl/Cmd+A/C/X/V, Backspace (up folder), Enter (open), Delete, F2 (rename).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      const mod = e.ctrlKey || e.metaKey
+      const key = e.key.toLowerCase()
       if (e.key === 'Escape') {
         if (contextMenu) {
           setContextMenu(null)
           return
         }
-        if (selected.size > 0) setSelected(new Set())
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && filteredItems.length > 0) {
+        if (selected.size > 0) {
+          setSelected(new Set())
+          return
+        }
+        if (clipboard) setClipboard(null)
+      } else if (mod && key === 'a' && filteredItems.length > 0) {
         e.preventDefault()
         setSelected(new Set(filteredItems.map((i) => i.name)))
+      } else if (mod && key === 'c' && selected.size > 0) {
+        e.preventDefault()
+        handleStageClipboard('copy')
+      } else if (mod && key === 'x' && selected.size > 0 && canWrite) {
+        e.preventDefault()
+        handleStageClipboard('move')
+      } else if (mod && key === 'v' && clipboard && canPasteHere) {
+        e.preventDefault()
+        handlePasteClipboard()
       } else if (e.key === 'Backspace' && path && activeShare) {
         e.preventDefault()
         const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
@@ -298,7 +430,21 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [selected, canWrite, filteredItems, handleDeleteSelected, contextMenu, path, activeShare, navigateTo, handleOpenEntry])
+  }, [
+    selected,
+    canWrite,
+    filteredItems,
+    handleDeleteSelected,
+    contextMenu,
+    path,
+    activeShare,
+    navigateTo,
+    handleOpenEntry,
+    clipboard,
+    canPasteHere,
+    handleStageClipboard,
+    handlePasteClipboard,
+  ])
 
   function openContextMenu(e: React.MouseEvent, entry: FileEntry) {
     e.preventDefault()
@@ -312,13 +458,31 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
     setContextMenu({ x, y, entry })
   }
 
-  function toggleSelect(name: string) {
+  function toggleSelect(name: string, shiftKey = false) {
+    if (shiftKey && lastSelectedRef.current) {
+      const a = filteredItems.findIndex((i) => i.name === lastSelectedRef.current)
+      const b = filteredItems.findIndex((i) => i.name === name)
+      if (a >= 0 && b >= 0) {
+        const [start, end] = a < b ? [a, b] : [b, a]
+        setSelected((prev) => {
+          const next = new Set(prev)
+          for (let i = start; i <= end; i++) {
+            const item = filteredItems[i]
+            if (item) next.add(item.name)
+          }
+          return next
+        })
+        lastSelectedRef.current = name
+        return
+      }
+    }
     setSelected((prev) => {
       const next = new Set(prev)
       if (next.has(name)) next.delete(name)
       else next.add(name)
       return next
     })
+    lastSelectedRef.current = name
   }
 
   function toggleSelectAll() {
@@ -359,24 +523,69 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
     )
   }
 
-  function handleTransferSubmit(e: FormEvent) {
-    e.preventDefault()
+  function handleTransferConfirm(destination: { share: string; path: string }, conflict: 'rename' | 'replace' | 'skip') {
     if (!transferMode || selectedItems.length === 0) return
-    const payload = {
-      items: selectedItems,
-      destination: { share: destShare || activeShare, path: destPath.trim().replace(/^\/+|\/+$/g, '') },
-      conflict: transferConflict,
+    runTransfer(transferMode, selectedItems, destination, conflict, () => setTransferMode(null))
+  }
+
+  function isInternalDrag(e: DragEvent): boolean {
+    return Boolean(internalDragItemsRef.current) || e.dataTransfer.types.includes(INTERNAL_DRAG_MIME)
+  }
+
+  function startInternalDrag(e: DragEvent, entry: FileEntry) {
+    if (!canWrite || !activeShare) return
+    const dragItems: FileItem[] = selected.has(entry.name)
+      ? selectedItems
+      : [{ share: activeShare, path: joinPath(path, entry.name) }]
+    internalDragItemsRef.current = dragItems
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(dragItems))
+    e.dataTransfer.setData('text/plain', dragItems.map((i) => i.path).join('\n'))
+  }
+
+  function endInternalDrag() {
+    internalDragItemsRef.current = null
+    setDropTargetKey(null)
+  }
+
+  function handleTargetDragOver(e: DragEvent, key: string) {
+    if (!isInternalDrag(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = 'move'
+    if (dropTargetKey !== key) setDropTargetKey(key)
+  }
+
+  function handleTargetDragLeave(key: string) {
+    if (dropTargetKey === key) setDropTargetKey(null)
+  }
+
+  function handleTargetDrop(e: DragEvent, destShare: string, destPath: string) {
+    if (!isInternalDrag(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    setDropTargetKey(null)
+    let items = internalDragItemsRef.current
+    if (!items) {
+      try {
+        items = JSON.parse(e.dataTransfer.getData(INTERNAL_DRAG_MIME)) as FileItem[]
+      } catch {
+        items = null
+      }
     }
-    const mutation = transferMode === 'copy' ? copyFiles : moveFiles
-    mutation.mutate(payload, {
-      onSuccess: (res) => {
-        setTransferMode(null)
-        setSelected(new Set())
-        if (res.job) notify.info(`${transferMode === 'copy' ? 'Copy' : 'Move'} queued`, 'Track progress in Jobs.')
-        else notify.success(transferMode === 'copy' ? 'Copied' : 'Moved', `${selectedItems.length} item(s) updated.`)
-      },
-      onError: (err) => notify.error(err),
+    internalDragItemsRef.current = null
+    if (!items || items.length === 0) return
+
+    const cleanDest = destPath.replace(/^\/+|\/+$/g, '')
+    const invalid = items.some((it) => {
+      if (it.share !== destShare) return false
+      const cleanSrc = it.path.replace(/^\/+|\/+$/g, '')
+      const parent = cleanSrc.includes('/') ? cleanSrc.slice(0, cleanSrc.lastIndexOf('/')) : ''
+      return cleanDest === cleanSrc || cleanDest.startsWith(cleanSrc + '/') || parent === cleanDest
     })
+    if (invalid) return
+
+    runTransfer('move', items, { share: destShare, path: cleanDest }, 'rename')
   }
 
   function handleZipDownload() {
@@ -396,7 +605,7 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
   }
 
   function onDragOver(e: DragEvent) {
-    if (!canWrite || !activeShare) return
+    if (!canWrite || !activeShare || isInternalDrag(e)) return
     e.preventDefault()
     if (!dragging) setDragging(true)
   }
@@ -407,6 +616,10 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
   }
 
   async function onDrop(e: DragEvent) {
+    if (isInternalDrag(e)) {
+      endInternalDrag()
+      return
+    }
     e.preventDefault()
     setDragging(false)
     if (!canWrite || !activeShare) return
@@ -425,7 +638,7 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
     <div className="relative flex flex-col gap-5" onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={(e) => void onDrop(e)}>
       <PageHeader
         title="File Manager"
-        info="Drag & drop files or entire folders to start a resumable batch upload (runs in a background Web Worker). Shortcuts: F2 rename, Delete remove, Esc clear selection."
+        info="Drag items onto folders, breadcrumbs, or shares to move; drop external files to upload. Shortcuts: Ctrl+C/X/V copy/cut/paste, Shift+Click range select, F2 rename, Delete remove, Esc clear."
         actions={
           activeShare && (
             <div className="flex flex-wrap items-center gap-2">
@@ -516,16 +729,22 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
                   .map((s) => {
                     const isCurrent = s.name === activeShare
                     const lvl = s.level === 'write' ? 'RW' : s.level === 'upload' ? 'UP' : 'RO'
+                    const shareWritable = s.level === 'write' || s.level === 'upload'
+                    const dropKey = `share:${s.name}`
                     return (
                       <button
                         key={s.id}
                         type="button"
                         onClick={() => navigateTo({ share: s.name, path: '' })}
+                        onDragOver={shareWritable ? (e) => handleTargetDragOver(e, dropKey) : undefined}
+                        onDragLeave={shareWritable ? () => handleTargetDragLeave(dropKey) : undefined}
+                        onDrop={shareWritable ? (e) => handleTargetDrop(e, s.name, '') : undefined}
                         className={cn(
                           'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors',
                           isCurrent
                             ? 'bg-primary-soft text-primary'
                             : 'text-fg-muted hover:bg-surface-2/70 hover:text-fg',
+                          dropTargetKey === dropKey && 'bg-primary-soft text-primary ring-2 ring-primary',
                         )}
                       >
                         <span className="flex min-w-0 items-center gap-2">
@@ -653,66 +872,93 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
               <button
                 type="button"
                 onClick={() => navigateTo({ share: activeShare, path: '' })}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-fg-muted transition-colors hover:bg-surface-3 hover:text-fg"
+                onDragOver={canWrite ? (e) => handleTargetDragOver(e, 'crumb:') : undefined}
+                onDragLeave={canWrite ? () => handleTargetDragLeave('crumb:') : undefined}
+                onDrop={canWrite ? (e) => handleTargetDrop(e, activeShare, '') : undefined}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-fg-muted transition-colors hover:bg-surface-3 hover:text-fg',
+                  dropTargetKey === 'crumb:' && 'bg-primary-soft text-primary ring-2 ring-primary',
+                )}
               >
                 <Home className="size-3.5" />
                 <span>{activeShare}</span>
               </button>
-              {breadcrumbs.map((crumb) => (
-                <span key={crumb.path} className="inline-flex items-center gap-1">
-                  <ChevronRight className="size-3.5 text-fg-subtle" />
-                  <button
-                    type="button"
-                    onClick={() => navigateTo({ share: activeShare, path: crumb.path })}
-                    className="rounded-md px-2 py-1 font-medium text-fg transition-colors hover:bg-surface-3"
-                  >
-                    {crumb.label}
-                  </button>
-                </span>
-              ))}
+              {breadcrumbs.map((crumb) => {
+                const dropKey = `crumb:${crumb.path}`
+                return (
+                  <span key={crumb.path} className="inline-flex items-center gap-1">
+                    <ChevronRight className="size-3.5 text-fg-subtle" />
+                    <button
+                      type="button"
+                      onClick={() => navigateTo({ share: activeShare, path: crumb.path })}
+                      onDragOver={canWrite ? (e) => handleTargetDragOver(e, dropKey) : undefined}
+                      onDragLeave={canWrite ? () => handleTargetDragLeave(dropKey) : undefined}
+                      onDrop={canWrite ? (e) => handleTargetDrop(e, activeShare, crumb.path) : undefined}
+                      className={cn(
+                        'rounded-md px-2 py-1 font-medium text-fg transition-colors hover:bg-surface-3',
+                        dropTargetKey === dropKey && 'bg-primary-soft text-primary ring-2 ring-primary',
+                      )}
+                    >
+                      {crumb.label}
+                    </button>
+                  </span>
+                )
+              })}
             </nav>
 
             {selected.size > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <Badge tone="info" className="tabular-nums">
-                  {selected.size} selected
+                  {selected.size} selected{selectedBytes > 0 ? ` · ${formatBytes(selectedBytes)}` : ''}
                 </Badge>
-                <Button variant="secondary" size="sm" className="h-7 px-2.5 text-xs" loading={prepareZip.isPending} onClick={handleZipDownload}>
+                <Button variant="secondary" size="sm" className="h-7 px-2 text-xs" loading={prepareZip.isPending} onClick={handleZipDownload}>
                   <Archive className="size-3.5" />
                   ZIP
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  title="Copy to clipboard (Ctrl+C)"
+                  onClick={() => handleStageClipboard('copy')}
+                >
+                  <Copy className="size-3.5" />
+                  Copy
                 </Button>
                 {canWrite && (
                   <>
                     <Button
                       variant="secondary"
                       size="sm"
-                      className="h-7 px-2.5 text-xs"
-                      onClick={() => {
-                        setDestShare(activeShare)
-                        setDestPath(path)
-                        setTransferMode('copy')
-                      }}
+                      className="h-7 px-2 text-xs"
+                      title="Cut to clipboard (Ctrl+X)"
+                      onClick={() => handleStageClipboard('move')}
                     >
-                      <Copy className="size-3.5" />
-                      Copy
+                      <Scissors className="size-3.5" />
+                      Cut
                     </Button>
                     <Button
                       variant="secondary"
                       size="sm"
-                      className="h-7 px-2.5 text-xs"
-                      onClick={() => {
-                        setDestShare(activeShare)
-                        setDestPath(path)
-                        setTransferMode('move')
-                      }}
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setTransferMode('copy')}
+                    >
+                      <CopyPlus className="size-3.5" />
+                      Copy to…
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setTransferMode('move')}
                     >
                       <MoveRight className="size-3.5" />
-                      Move
+                      Move to…
                     </Button>
                     <Button
                       variant="danger"
                       size="sm"
-                      className="h-7 px-2.5 text-xs"
+                      className="h-7 px-2 text-xs"
                       loading={deleteFiles.isPending}
                       onClick={handleDeleteSelected}
                     >
@@ -729,6 +975,61 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
               </span>
             )}
           </div>
+
+          {/* Clipboard Paste Bar (Cut / Copy across folders and shares) */}
+          {clipboard && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-primary/25 bg-primary-soft/45 px-4 py-2 text-xs">
+              <div className="flex min-w-0 items-center gap-2 text-fg">
+                {clipboard.mode === 'move' ? (
+                  <Scissors className="size-3.5 shrink-0 text-primary" />
+                ) : (
+                  <Copy className="size-3.5 shrink-0 text-primary" />
+                )}
+                <span className="truncate">
+                  <strong>
+                    {clipboard.items.length} item{clipboard.items.length === 1 ? '' : 's'}
+                  </strong>{' '}
+                  {clipboard.mode === 'move' ? 'cut' : 'copied'} from{' '}
+                  <code className="text-[0.7rem] text-fg-muted">
+                    /{clipboard.sourceShare}
+                    {clipboard.sourcePath ? `/${clipboard.sourcePath}` : ''}
+                  </code>
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Select
+                  className="h-7 w-36 text-xs"
+                  value={clipboardConflict}
+                  onChange={(e) => setClipboardConflict(e.target.value as 'rename' | 'replace' | 'skip')}
+                  aria-label="Paste conflict handling"
+                >
+                  <option value="rename">Keep both</option>
+                  <option value="replace">Replace existing</option>
+                  <option value="skip">Skip existing</option>
+                </Select>
+                <Button
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={!canPasteHere}
+                  loading={copyFiles.isPending || moveFiles.isPending}
+                  onClick={handlePasteClipboard}
+                >
+                  <ClipboardPaste className="size-3.5" />
+                  Paste here
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-7"
+                  aria-label="Clear clipboard"
+                  title="Clear clipboard (Esc)"
+                  onClick={() => setClipboard(null)}
+                >
+                  <X className="size-3.5" />
+                </Button>
+              </div>
+            </div>
+          )}
 
           {/* Virtualized File Listing */}
           {entries.isLoading ? (
@@ -786,10 +1087,18 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
                       if (!entry) return null
                       const isChecked = selected.has(entry.name)
                       const entryPath = joinPath(path, entry.name)
+                      const isCut = Boolean(cutSet?.has(entryPath))
+                      const dropKey = `folder:${entry.name}`
 
                       return (
                         <div
                           key={entry.name}
+                          draggable={canWrite}
+                          onDragStart={(e) => startInternalDrag(e, entry)}
+                          onDragEnd={endInternalDrag}
+                          onDragOver={canWrite && entry.isDir ? (e) => handleTargetDragOver(e, dropKey) : undefined}
+                          onDragLeave={canWrite && entry.isDir ? () => handleTargetDragLeave(dropKey) : undefined}
+                          onDrop={canWrite && entry.isDir ? (e) => handleTargetDrop(e, activeShare, entryPath) : undefined}
                           onContextMenu={(e) => openContextMenu(e, entry)}
                           style={{
                             position: 'absolute',
@@ -802,13 +1111,19 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
                           className={cn(
                             'group grid grid-cols-[2.5rem_minmax(0,1fr)_6.5rem_10.5rem_6.5rem] items-center border-b border-border px-4 text-sm transition-colors hover:bg-surface-2/50',
                             isChecked && 'bg-primary-soft/35',
+                            isCut && 'opacity-50',
+                            dropTargetKey === dropKey && 'bg-primary-soft ring-2 ring-inset ring-primary',
                           )}
                         >
                           <div>
                             <input
                               type="checkbox"
                               checked={isChecked}
-                              onChange={() => toggleSelect(entry.name)}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                toggleSelect(entry.name, e.shiftKey)
+                              }}
+                              onChange={() => {}}
                               aria-label={`Select ${entry.name}`}
                               className="accent-primary"
                             />
@@ -889,20 +1204,35 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
                       >
                         {slice.map((entry) => {
                           const isChecked = selected.has(entry.name)
+                          const entryPath = joinPath(path, entry.name)
+                          const isCut = Boolean(cutSet?.has(entryPath))
+                          const dropKey = `folder:${entry.name}`
                           return (
                             <div
                               key={entry.name}
+                              draggable={canWrite}
+                              onDragStart={(e) => startInternalDrag(e, entry)}
+                              onDragEnd={endInternalDrag}
+                              onDragOver={canWrite && entry.isDir ? (e) => handleTargetDragOver(e, dropKey) : undefined}
+                              onDragLeave={canWrite && entry.isDir ? () => handleTargetDragLeave(dropKey) : undefined}
+                              onDrop={canWrite && entry.isDir ? (e) => handleTargetDrop(e, activeShare, entryPath) : undefined}
                               onContextMenu={(e) => openContextMenu(e, entry)}
                               className={cn(
                                 'group flex flex-col justify-between rounded-xl border border-border bg-bg p-3 transition-all hover:border-border-strong',
                                 isChecked && 'border-primary bg-primary-soft/30',
+                                isCut && 'opacity-50',
+                                dropTargetKey === dropKey && 'border-primary bg-primary-soft ring-2 ring-primary',
                               )}
                             >
                               <div className="relative flex flex-col gap-2">
                                 <input
                                   type="checkbox"
                                   checked={isChecked}
-                                  onChange={() => toggleSelect(entry.name)}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    toggleSelect(entry.name, e.shiftKey)
+                                  }}
+                                  onChange={() => {}}
                                   aria-label={`Select ${entry.name}`}
                                   className="absolute top-1.5 left-1.5 z-10 accent-primary"
                                 />
@@ -1020,63 +1350,25 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
         </form>
       </Dialog>
 
-      {/* Copy / Move dialog */}
-      <Dialog
+      {/* Visual Copy / Move Folder Picker */}
+      <TransferDialog
         open={Boolean(transferMode)}
+        mode={transferMode ?? 'copy'}
+        items={selectedItems}
+        sourceShare={activeShare}
+        sourcePath={path}
+        shares={shareList}
+        pending={copyFiles.isPending || moveFiles.isPending}
         onClose={() => setTransferMode(null)}
-        size="sm"
-        title={transferMode === 'copy' ? `Copy ${selected.size} item(s)` : `Move ${selected.size} item(s)`}
-      >
-        <form onSubmit={handleTransferSubmit} className="flex flex-col gap-4">
-          <FormField label="Destination share" htmlFor="dest-share">
-            <Select id="dest-share" value={destShare} onChange={(e) => setDestShare(e.target.value)}>
-              {shareList.map((s) => (
-                <option key={s.id} value={s.name}>
-                  {s.name}
-                </option>
-              ))}
-            </Select>
-          </FormField>
-          <FormField
-            label="Destination folder"
-            htmlFor="dest-path"
-            info="Path inside the destination share. Leave blank for the share's top folder."
-          >
-            <Input
-              id="dest-path"
-              value={destPath}
-              onChange={(e) => setDestPath(e.target.value)}
-              placeholder="Documents/Archive"
-            />
-          </FormField>
-          <FormField label="If a file already exists" htmlFor="dest-conflict">
-            <Select
-              id="dest-conflict"
-              value={transferConflict}
-              onChange={(e) => setTransferConflict(e.target.value as 'rename' | 'replace' | 'skip')}
-            >
-              <option value="rename">Keep both (auto-rename)</option>
-              <option value="replace">Replace existing</option>
-              <option value="skip">Skip existing</option>
-            </Select>
-          </FormField>
-          <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setTransferMode(null)}>
-              Cancel
-            </Button>
-            <Button type="submit" loading={copyFiles.isPending || moveFiles.isPending}>
-              {transferMode === 'copy' ? 'Copy here' : 'Move here'}
-            </Button>
-          </div>
-        </form>
-      </Dialog>
+        onConfirm={handleTransferConfirm}
+      />
 
       {/* Right-click context menu */}
       {contextMenu && (
         <div
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 w-48 overflow-hidden rounded-xl border border-border bg-surface p-1 text-xs shadow-pop"
+          className="fixed z-50 w-52 overflow-hidden rounded-xl border border-border bg-surface p-1 text-xs shadow-pop"
         >
           <button
             type="button"
@@ -1115,9 +1407,82 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
             Download as ZIP{selected.size > 1 ? ` (${selected.size})` : ''}
           </button>
 
+          <div className="my-1 border-t border-border" />
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null)
+              handleStageClipboard('copy')
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-surface-2"
+          >
+            <Copy className="size-3.5 text-fg-muted" />
+            Copy{selected.size > 1 ? ` (${selected.size})` : ''}
+            <span className="ml-auto font-mono text-[0.65rem] text-fg-subtle">Ctrl+C</span>
+          </button>
+
           {canWrite && (
             <>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null)
+                  handleStageClipboard('move')
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-surface-2"
+              >
+                <Scissors className="size-3.5 text-fg-muted" />
+                Cut{selected.size > 1 ? ` (${selected.size})` : ''}
+                <span className="ml-auto font-mono text-[0.65rem] text-fg-subtle">Ctrl+X</span>
+              </button>
+              {clipboard && canPasteHere && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null)
+                    handlePasteClipboard()
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium text-primary hover:bg-primary-soft/50"
+                >
+                  <ClipboardPaste className="size-3.5" />
+                  Paste here ({clipboard.items.length})
+                  <span className="ml-auto font-mono text-[0.65rem] opacity-70">Ctrl+V</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null)
+                  handleDuplicateSelected()
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-surface-2"
+              >
+                <CopyPlus className="size-3.5 text-fg-muted" />
+                Duplicate
+              </button>
               <div className="my-1 border-t border-border" />
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null)
+                  setTransferMode('copy')
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-surface-2"
+              >
+                <Copy className="size-3.5 text-fg-muted" />
+                Copy to…
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null)
+                  setTransferMode('move')
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-surface-2"
+              >
+                <MoveRight className="size-3.5 text-fg-muted" />
+                Move to…
+              </button>
               {selected.size === 1 && (
                 <button
                   type="button"
@@ -1134,32 +1499,6 @@ export function FilesPage({ share, path, onNavigate }: FilesPageProps) {
                   <span className="ml-auto font-mono text-[0.65rem] text-fg-subtle">F2</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  setContextMenu(null)
-                  setDestShare(activeShare)
-                  setDestPath(path)
-                  setTransferMode('copy')
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-surface-2"
-              >
-                <Copy className="size-3.5 text-fg-muted" />
-                Copy{selected.size > 1 ? ` (${selected.size})` : ''}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setContextMenu(null)
-                  setDestShare(activeShare)
-                  setDestPath(path)
-                  setTransferMode('move')
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-surface-2"
-              >
-                <MoveRight className="size-3.5 text-fg-muted" />
-                Move{selected.size > 1 ? ` (${selected.size})` : ''}
-              </button>
               <div className="my-1 border-t border-border" />
               <button
                 type="button"
